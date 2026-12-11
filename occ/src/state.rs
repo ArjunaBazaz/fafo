@@ -207,14 +207,18 @@ impl VersionedState {
             }
             let mut values = TimedGuard::new(|| self.shard(hash).write(), timing.as_deref_mut());
             let history = values.entry(*hash).or_insert_with(|| {
-                vec![VersionedValue {
+                // The baseline and first committed value are always installed
+                // together. Reserve both slots to avoid an immediate reallocation.
+                let mut history = Vec::with_capacity(2);
+                history.push(VersionedValue {
                     version: 0,
                     value: if op == OP_CREATE {
                         None
                     } else {
                         Some(Arc::from(old_value))
                     },
-                }]
+                });
+                history
             });
             history.push(VersionedValue {
                 version,
