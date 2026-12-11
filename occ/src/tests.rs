@@ -211,6 +211,33 @@ fn independent_transfers_do_not_retry() {
 }
 
 #[test]
+fn stale_prepared_success_is_discarded_and_retry_uses_fresh_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ads = MockADS::new();
+    ads.add_account(&address(100), &AccountInfo::from_balance(U256::from(100)));
+    let r = runtime(ads, temp.path().to_str().unwrap());
+    let first_tx = transfer(100, 101, 10);
+    let second_tx = transfer(100, 102, 20);
+    let mut first = execute(&r, &first_tx, 0);
+    let stale = execute(&r, &second_tx, 0);
+    assert!(stale.output.0.is_ok());
+    assert!(stale.publication.is_some());
+    assert!(r.state.validate(&first.reads));
+    r.state
+        .publish_prepared_timed(first.publication.as_mut().unwrap(), None);
+    assert!(!r.state.validate(&stale.reads));
+    drop(stale);
+    assert!(account(&r, 102).is_none());
+    let mut retry = execute(&r, &second_tx, r.state.version());
+    assert!(r.state.validate(&retry.reads));
+    r.state
+        .publish_prepared_timed(retry.publication.as_mut().unwrap(), None);
+    for (id, balance) in [(100, 70), (101, 10), (102, 20)] {
+        assert_eq!(account(&r, id).unwrap().balance, U256::from(balance));
+    }
+}
+
+#[test]
 fn contract_storage_is_private_until_commit_and_revalidated() {
     let temp = tempfile::tempdir().unwrap();
     let mut ads = MockADS::new();
@@ -394,6 +421,8 @@ fn persisted_run_config(occ_config: OccConfig, timings_enabled: bool) -> Vec<[u8
         assert!(
             timing.worker_attempt_ns >= timing.worker_reads.wait_ns + timing.worker_reads.hold_ns
         );
+        assert!(timing.worker_attempt_ns >= timing.worker_preparation_ns);
+        assert!(timing.coordinator_retry_ns >= timing.retry_preparation_ns);
         assert_eq!(
             timing.retry_reads.acquisitions == 0,
             result.stats.validation_failures == 0

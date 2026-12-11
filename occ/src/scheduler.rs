@@ -79,6 +79,7 @@ where
             if let Some(timing) = stats.timings.as_mut() {
                 timing.coordinator_result_wait_ns += wait_clock.elapsed_ns();
                 timing.worker_attempt_ns += attempt.worker_ns;
+                timing.worker_preparation_ns += attempt.preparation_ns;
                 timing
                     .worker_reads
                     .merge(attempt.read_timing.take().unwrap());
@@ -101,6 +102,7 @@ where
                 ));
                 if let Some(timing) = stats.timings.as_mut() {
                     timing.coordinator_retry_ns += retry_clock.elapsed_ns();
+                    timing.retry_preparation_ns += attempt.preparation_ns;
                     timing
                         .retry_reads
                         .merge(attempt.read_timing.take().unwrap());
@@ -114,10 +116,9 @@ where
                         .map(|t| &mut t.coordinator_validation)
                 ));
             }
-            if let Some((changes, _, _, codes, _, _)) = &attempt.output.1 {
-                runtime.state.publish_timed(
-                    changes,
-                    codes,
+            if let Some(publication) = attempt.publication.as_mut() {
+                runtime.state.publish_prepared_timed(
+                    publication,
                     stats
                         .timings
                         .as_mut()

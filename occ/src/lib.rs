@@ -266,7 +266,7 @@ impl OccExecutor {
                             pending_codes.extend(codes);
                             pending_changes.push(change_set);
                         }
-                        retired.push((attempt.reads, rejected));
+                        retired.push((attempt.reads, attempt.publication, rejected));
                         if (index + 1) % batch_size == 0 || index + 1 == transactions.len() {
                             send(persistence::Batch {
                                 index: index / batch_size,

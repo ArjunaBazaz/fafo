@@ -15,9 +15,10 @@ def report(paths):
             metrics = json.load(source)["metrics"]
         if "occ.timing.block_ns" not in metrics:
             raise ValueError(f"{path}: no OCC timings; rebuild and run with OCC_TIMINGS=1")
-        layouts.add("occ.timing.persistence_worker_ns" in metrics)
+        layouts.add(("occ.timing.persistence_worker_ns" in metrics,
+                     "occ.timing.worker_preparation_ns" in metrics))
         if len(layouts) > 1:
-            raise ValueError("cannot mix timings from before and after the OCC pipeline change")
+            raise ValueError("cannot mix timing layouts from different OCC pipeline versions")
         for name, item in metrics.items():
             if name.startswith("occ.timing."):
                 value = float(item["value"])
@@ -59,12 +60,16 @@ def report(paths):
         row(label, key, "scheduler_ns")
     print("\nWorker sums overlap each other and the coordinator; do not add them to block time.")
     row("Worker attempt wall time", "worker_attempt_ns")
+    if "worker_preparation_ns" in totals:
+        row("  Publication preparation (attempt subset)", "worker_preparation_ns")
     row("Worker read-lock acquisition time", "worker_read_lock_wait_ns")
     row("Worker read-lock hold time", "worker_read_lock_hold_ns")
     print(f"Worker read-lock acquisitions: {int(value('worker_read_lock_count'))}")
     print("\nRetry read-lock times are already included in synchronous retry time.")
     row("Retry read-lock acquisition time", "retry_read_lock_wait_ns")
     row("Retry read-lock hold time", "retry_read_lock_hold_ns")
+    if "retry_preparation_ns" in totals:
+        row("Retry publication preparation (retry subset)", "retry_preparation_ns")
     print(f"Retry read-lock acquisitions: {int(value('retry_read_lock_count'))}")
     print(f"Validation acquisitions: {int(value('coordinator_validation_count'))}; "
           f"publication acquisitions: {int(value('coordinator_publish_count'))}")

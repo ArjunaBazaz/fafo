@@ -2,7 +2,7 @@
 //! Persistence workers are reserved from the
 //! executor's existing thread budget, rather than added on top of it.
 use super::attempt::Attempt;
-use super::state::ReadSet;
+use super::state::{PreparedPublication, ReadSet};
 use super::timing::{Clock, PersistenceTimings};
 use super::{ExeTask, OccExecutor};
 use anyhow::{anyhow, Result};
@@ -27,7 +27,7 @@ pub(crate) struct Batch {
     pub codes: Vec<(Address, Bytecode)>,
     // Reclaim accepted read metadata and rejected speculative results away
     // from the ordered validator. The bounded queue also bounds this garbage.
-    pub retired: Vec<(ReadSet, Option<Attempt>)>,
+    pub retired: Vec<(ReadSet, Option<PreparedPublication>, Option<Attempt>)>,
 }
 
 impl Batch {

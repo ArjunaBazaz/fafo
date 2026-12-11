@@ -174,6 +174,27 @@ See `bench-sendeth/readme.md` for commands and the timing report helper.
 Workers execute private attempts against a versioned committed snapshot and
 record actual account/storage reads, including absence reads and storage dust
 metadata. A snapshot is acquired when the worker starts, not when work is queued.
+After change-set encoding, the same execution worker prepares attempt-private
+publication buffers: owned new/baseline values, shard indexes, and immutable
+bytecode hashes. Preparation takes no overlay locks and publishes nothing.
+After successful validation the coordinator moves those buffers into the
+version histories, retaining the two-entry initial history capacity, and advances
+the watermark only after every write is installed. Hash-map insertion and
+history allocation/growth remain coordinator work. The original change set is
+unchanged and still goes to QMDB through the existing persistence path.
+Unused baseline buffers and preparation containers are retired with read sets
+on persistence workers; rejected attempts retain their private buffers until
+retirement. Preparing baselines speculatively can allocate buffers that turn out
+to be unnecessary, so performance and memory tradeoffs should also be measured
+under contention. Synchronous retries prepare fresh buffers on the coordinator,
+as part of their existing retry cost; they never reuse stale preparation.
+
+With timings enabled, `worker_preparation_ns` is a subset of worker attempt
+time (including rejected attempts), and `retry_preparation_ns` is a subset of
+coordinator retry time. The report helper displays both when present and still
+accepts older metrics without these counters. Compare publication plus execution
+costs and end-to-end throughput; moving work does not eliminate its CPU cost.
+
 The coordinator validates and commits in input transaction order. A stale head
 is discarded and reexecuted against the current committed state while later
 commits wait, ensuring progress. Failed attempts are validated too: a previous

@@ -54,11 +54,15 @@ pub struct OccTimings {
     pub retry_reads: LockTimings,
     /// Summed worker attempt wall time; overlaps coordinator and other workers.
     pub worker_attempt_ns: u64,
+    /// Subset of worker attempt time, including rejected attempts.
+    pub worker_preparation_ns: u64,
+    /// Subset of synchronous coordinator retry time.
+    pub retry_preparation_ns: u64,
 }
 
 impl OccTimings {
     /// Additive measurements; `_ns` values are nanoseconds, others are counts.
-    pub fn measurements(&self) -> [(&'static str, u64); 32] {
+    pub fn measurements(&self) -> [(&'static str, u64); 34] {
         [
             ("persistence_worker_ns", self.persistence.worker_ns),
             ("persistence_code_ns", self.persistence.code_ns),
@@ -113,6 +117,8 @@ impl OccTimings {
             ("retry_read_lock_hold_ns", self.retry_reads.hold_ns),
             ("retry_read_lock_count", self.retry_reads.acquisitions),
             ("worker_attempt_ns", self.worker_attempt_ns),
+            ("worker_preparation_ns", self.worker_preparation_ns),
+            ("retry_preparation_ns", self.retry_preparation_ns),
         ]
     }
 }

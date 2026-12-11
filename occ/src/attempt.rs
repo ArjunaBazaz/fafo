@@ -1,7 +1,7 @@
 //! Execute once without predictions; reuse the unchanged state encoder only
 //! after actual writes are known. No FAFO scheduling/access-check code is edited.
-use super::state::ReadSet;
-use super::timing::LockTimings;
+use super::state::{PreparedPublication, ReadSet};
+use super::timing::{Clock, LockTimings};
 use super::tx_context::{Runtime, TxContext};
 use crate::Tx;
 use exepipe_common::access_set::{
@@ -35,6 +35,8 @@ type ExecutionOutput = (Result<ResultAndState, ExecutionError>, Option<Effects>)
 pub(crate) struct Attempt {
     pub reads: ReadSet,
     pub output: ExecutionOutput,
+    pub publication: Option<PreparedPublication>,
+    pub preparation_ns: u64,
     pub read_timing: Option<LockTimings>,
     pub worker_ns: u64,
 }
@@ -43,6 +45,8 @@ fn failed(reads: ReadSet, error: ExecutionError, read_timing: Option<LockTimings
     Attempt {
         reads,
         output: (Err(error), None),
+        publication: None,
+        preparation_ns: 0,
         read_timing,
         worker_ns: 0,
     }
@@ -127,22 +131,29 @@ pub(crate) fn execute<T: ADS>(runtime: &Runtime<T>, tx: &Tx, snapshot: u64) -> A
         crw_sets: &actual_writes,
     });
     match effects {
-        Ok((changes, reward, creation_gas, codes)) => Attempt {
-            reads,
-            read_timing,
-            worker_ns: 0,
-            output: (
-                Ok(result),
-                Some((
-                    changes,
-                    reward,
-                    creation_gas + gas_used,
-                    codes,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-            ),
-        },
+        Ok((changes, reward, creation_gas, codes)) => {
+            let clock = Clock::start(runtime.timings_enabled);
+            let publication = PreparedPublication::new(&changes, &codes);
+            let preparation_ns = clock.elapsed_ns();
+            Attempt {
+                reads,
+                publication: Some(publication),
+                preparation_ns,
+                read_timing,
+                worker_ns: 0,
+                output: (
+                    Ok(result),
+                    Some((
+                        changes,
+                        reward,
+                        creation_gas + gas_used,
+                        codes,
+                        Vec::new(),
+                        Vec::new(),
+                    )),
+                ),
+            }
+        }
         Err(error) => failed(reads, error, read_timing),
     }
 }

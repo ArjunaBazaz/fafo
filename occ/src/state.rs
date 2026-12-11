@@ -25,6 +25,52 @@ struct VersionedValue {
 
 type Values = HashMap<Hash32, Vec<VersionedValue>>;
 
+struct PreparedWrite {
+    hash: Hash32,
+    shard: usize,
+    baseline: Value,
+    value: Value,
+}
+
+/// Attempt-private owned buffers. Preparing them never changes committed state.
+/// After publication, unused baselines and containers are retired off-thread.
+pub(crate) struct PreparedPublication {
+    writes: Vec<PreparedWrite>,
+    codes: Vec<(B256, Bytecode)>,
+}
+
+impl PreparedPublication {
+    pub fn new(changes: &ChangeSet, codes: &HashMap<Address, Bytecode>) -> Self {
+        // Native transfers usually publish two account records.
+        let mut writes = Vec::with_capacity(2);
+        changes.apply_op_in_range(|op, hash, _, value, old_value, _| {
+            if matches!(op, OP_CREATE | OP_WRITE | OP_DELETE) {
+                writes.push(PreparedWrite {
+                    hash: *hash,
+                    shard: VersionedState::shard_index(hash),
+                    baseline: if op == OP_CREATE {
+                        None
+                    } else {
+                        Some(Arc::from(old_value))
+                    },
+                    value: if op == OP_DELETE {
+                        None
+                    } else {
+                        Some(Arc::from(value))
+                    },
+                });
+            }
+        });
+        Self {
+            writes,
+            codes: codes
+                .values()
+                .map(|code| (code.hash_slow(), code.clone()))
+                .collect(),
+        }
+    }
+}
+
 pub(crate) struct VersionedState {
     // Only the coordinator publishes. The watermark advances after all of a
     // transaction's writes are installed, so snapshots never see half a commit.
@@ -46,10 +92,14 @@ impl Default for VersionedState {
 }
 
 impl VersionedState {
-    fn shard(&self, hash: &Hash32) -> &RwLock<Values> {
+    fn shard_index(hash: &Hash32) -> usize {
         // Same partitioning as FAFO's byte cache.
         let index = u64::from_be_bytes(hash[..8].try_into().unwrap()) as usize;
-        &self.shards[index % BYTES_CACHE_SHARD_COUNT]
+        index % BYTES_CACHE_SHARD_COUNT
+    }
+
+    fn shard(&self, hash: &Hash32) -> &RwLock<Values> {
+        &self.shards[Self::shard_index(hash)]
     }
 
     pub fn version(&self) -> u64 {
@@ -185,50 +235,41 @@ impl VersionedState {
     /// explicit absence value, so reads cannot resurrect a value from QMDB.
     #[cfg(test)]
     pub fn publish(&self, changes: &ChangeSet, codes: &HashMap<Address, Bytecode>) {
-        self.publish_timed(changes, codes, None)
+        let mut prepared = PreparedPublication::new(changes, codes);
+        self.publish_prepared_timed(&mut prepared, None)
     }
 
-    pub fn publish_timed(
+    /// Called once, only for a validated attempt, by the sole coordinator.
+    pub fn publish_prepared_timed(
         &self,
-        changes: &ChangeSet,
-        codes: &HashMap<Address, Bytecode>,
+        prepared: &mut PreparedPublication,
         mut timing: Option<&mut LockTimings>,
     ) {
         let version = self.version() + 1;
-        if !codes.is_empty() {
+        if !prepared.codes.is_empty() {
             let mut committed_codes = self.codes.write();
-            for code in codes.values() {
-                committed_codes.insert(code.hash_slow(), code.clone());
+            for (hash, code) in prepared.codes.drain(..) {
+                committed_codes.insert(hash, code);
             }
         }
-        changes.apply_op_in_range(|op, hash, _, value, old_value, _| {
-            if !matches!(op, OP_CREATE | OP_WRITE | OP_DELETE) {
-                return;
-            }
-            let mut values = TimedGuard::new(|| self.shard(hash).write(), timing.as_deref_mut());
-            let history = values.entry(*hash).or_insert_with(|| {
+        for write in &mut prepared.writes {
+            let mut values =
+                TimedGuard::new(|| self.shards[write.shard].write(), timing.as_deref_mut());
+            let history = values.entry(write.hash).or_insert_with(|| {
                 // The baseline and first committed value are always installed
                 // together. Reserve both slots to avoid an immediate reallocation.
                 let mut history = Vec::with_capacity(2);
                 history.push(VersionedValue {
                     version: 0,
-                    value: if op == OP_CREATE {
-                        None
-                    } else {
-                        Some(Arc::from(old_value))
-                    },
+                    value: write.baseline.take(),
                 });
                 history
             });
             history.push(VersionedValue {
                 version,
-                value: if op == OP_DELETE {
-                    None
-                } else {
-                    Some(Arc::from(value))
-                },
+                value: write.value.take(),
             });
-        });
+        }
         self.version.store(version, Ordering::Release);
     }
 
@@ -272,6 +313,88 @@ mod tests {
     use super::*;
     use exepipe::test_helper::MockADS;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn prepared_buffers_are_private_and_moved_into_histories_without_copying() {
+        let state = VersionedState::default();
+        let mut ads = MockADS::new();
+        let key = b"prepared existing key";
+        let hash = qmdb::utils::hasher::hash(key);
+        ads.add_entry(
+            qmdb::test_helper::EntryBuilder::kv(key.as_slice(), b"old".as_slice())
+                .build_and_dump(&[]),
+        );
+        let change = |value: &[u8], old: &[u8]| {
+            let mut changes = ChangeSet::new();
+            changes.add_op_with_old_value(
+                OP_WRITE,
+                qmdb::utils::byte0_to_shard_id(hash[0]) as u8,
+                &hash,
+                key,
+                value,
+                old,
+                None,
+            );
+            changes.sort();
+            changes
+        };
+        let mut prepared = PreparedPublication::new(&change(b"new", b"old"), &HashMap::new());
+        let owned = prepared.writes[0].value.as_ref().unwrap().clone();
+        let baseline = prepared.writes[0].baseline.as_ref().unwrap().clone();
+        assert_eq!(state.version(), 0);
+        assert_eq!(
+            state.read(&ads, 1, 0, &hash, key).1.unwrap().as_ref(),
+            b"old"
+        );
+        state.publish_prepared_timed(&mut prepared, None);
+        let committed = state.read(&ads, 1, 1, &hash, key).1.unwrap();
+        let original = state.read(&ads, 1, 0, &hash, key).1.unwrap();
+        assert!(Arc::ptr_eq(&owned, &committed));
+        assert!(Arc::ptr_eq(&baseline, &original));
+        assert!(prepared.writes[0].value.is_none());
+        assert!(prepared.writes[0].baseline.is_none());
+
+        let mut next = PreparedPublication::new(&change(b"latest", b"new"), &HashMap::new());
+        state.publish_prepared_timed(&mut next, None);
+        // Existing histories keep their original baseline. The redundant private
+        // baseline stays with the retired preparation rather than being freed here.
+        assert!(next.writes[0].baseline.is_some());
+        assert_eq!(
+            state.read(&ads, 1, 0, &hash, key).1.unwrap().as_ref(),
+            b"old"
+        );
+        assert_eq!(
+            state.read(&ads, 1, 1, &hash, key).1.unwrap().as_ref(),
+            b"new"
+        );
+        assert_eq!(
+            state.read(&ads, 1, 2, &hash, key).1.unwrap().as_ref(),
+            b"latest"
+        );
+    }
+
+    #[test]
+    fn discarded_preparation_releases_buffers_without_changing_state() {
+        let state = VersionedState::default();
+        let hash = qmdb::utils::hasher::hash(b"private key");
+        let mut changes = ChangeSet::new();
+        changes.add_op_with_old_value(
+            OP_CREATE,
+            qmdb::utils::byte0_to_shard_id(hash[0]) as u8,
+            &hash,
+            b"private key",
+            b"private value",
+            b"",
+            None,
+        );
+        changes.sort();
+        let prepared = PreparedPublication::new(&changes, &HashMap::new());
+        let buffer = Arc::downgrade(prepared.writes[0].value.as_ref().unwrap());
+        drop(prepared);
+        assert!(buffer.upgrade().is_none());
+        assert_eq!(state.version(), 0);
+        assert!(!state.shard(&hash).read().contains_key(&hash));
+    }
 
     #[test]
     fn snapshot_watermark_hides_partial_cross_shard_publication() {
