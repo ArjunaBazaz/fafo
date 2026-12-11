@@ -24,8 +24,37 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKLOAD_MARKER = "Initialized blocks workload file: "
 
 
+def add_occ_worker_args(parser):
+    parser.add_argument("--occ-execution-workers", "--occ-workers", type=int,
+                        help="OCC execution threads, excluding persistence and coordinator")
+    parser.add_argument("--occ-persistence-workers", type=int,
+                        help="OCC submission threads; 0 submits inline")
+
+
+def validate_occ_workers(args, parser):
+    supplied = args.occ_execution_workers is not None or args.occ_persistence_workers is not None
+    if supplied and args.executor not in ("occ", "both"):
+        parser.error("OCC worker options require --executor occ (or both for RAM sweeps)")
+    if args.occ_execution_workers is not None and args.occ_execution_workers < 1:
+        parser.error("--occ-execution-workers must be positive")
+    if args.occ_persistence_workers is not None and args.occ_persistence_workers < 0:
+        parser.error("--occ-persistence-workers must be nonnegative")
+
+
+def occ_worker_flags(args, executor=None):
+    if (executor or args.executor) != "occ":
+        return []
+    flags = []
+    for name in ("occ_execution_workers", "occ_persistence_workers"):
+        value = getattr(args, name)
+        if value is not None:
+            flags.extend(["--" + name.replace("_", "-"), str(value)])
+    return flags
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_occ_worker_args(parser)
     parser.add_argument("--db-dir", default="/tmp/QMDB")
     parser.add_argument("--size", default="medium", help="fast, medium, full, or account-count bits")
     parser.add_argument("--token", choices=("eth", "token"), default="eth")
@@ -40,6 +69,7 @@ def parse_args(argv=None):
                         help="new file for combined logs and summary; individual JSON files go in FILE.runs/")
     parser.add_argument("--binary", type=Path, help="use an already-built executable and skip Cargo build")
     args = parser.parse_args(argv)
+    validate_occ_workers(args, parser)
     if args.runs < 1:
         parser.error("n must be at least 1")
     presets = {"fast": 18, "medium": 26, "full": 30}
@@ -122,6 +152,9 @@ def read_metrics(filename, executor):
             raise ValueError("inconsistent OCC counters or final executor errors")
         result.update(attempts=attempts, aborted=aborted,
                       abort_pct=100 * aborted / attempts)
+        for name in ("execution_workers", "persistence_workers"):
+            if "occ." + name in data["metrics"]:
+                result["occ_" + name] = int(metric("occ." + name))
     if executor == "serial":
         finalized = metric("serial.txns_processed")
         attempts = metric("serial.attempts")
@@ -158,6 +191,11 @@ def execute(args, log, artifacts):
         resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
     records = []
     report = {"executor": args.executor, "requested_runs": args.runs, "status": "failed", "runs": records}
+    if args.executor == "occ":
+        report["requested_occ_workers"] = {
+            "execution": args.occ_execution_workers,
+            "persistence": args.occ_persistence_workers,
+        }
     try:
         if args.binary:
             binary = args.binary.expanduser().resolve()
@@ -196,7 +234,7 @@ def execute(args, log, artifacts):
         for index in range(1, args.runs + 1):
             log(f"\n=== Measured run {index}/{args.runs}: {args.executor} ===\n")
             metrics_file = artifacts / f"run-{index:03d}.metrics.json"
-            command = common + ["--executor", args.executor, "--output", str(metrics_file),
+            command = common + occ_worker_flags(args) + ["--executor", args.executor, "--output", str(metrics_file),
                                 "replay-workload", "--blocks-workload-filename", paths[0]]
             timing, _ = run_command(command, log, env)
             result = read_metrics(metrics_file, args.executor)

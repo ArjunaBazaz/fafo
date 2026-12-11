@@ -394,3 +394,34 @@ By default `run.sh` will look for `eth.ndjson.gz` (ETH transfers) or
 `token_erc20.ndjson.gz` (ERC-20 transfers) under that directory.
 
 ---
+# Configurable OCC workers
+
+Use `--occ-execution-workers N` and `--occ-persistence-workers N` with
+`--executor occ`. These count background execution and submission threads
+separately; the coordinator and QMDB threads are additional. Execution must be
+positive; zero persistence workers submits inline. Defaults remain 100 and 1.
+`--occ-workers` aliases `--occ-execution-workers`, not the old internal total
+background-thread field. Flags apply to the direct Rust CLI, `run.sh`, repeated
+runs, SSD sweeps, and RAM sweeps. Combined RAM sweeps forward them to OCC only.
+Neither FAFO nor the serial reference accepts these overrides.
+
+```bash
+cargo build --locked --profile profiling -p bench-sendeth --bin bench-sendeth
+OCC_TIMINGS=1 python3 bench-sendeth/run_benchmarks.py \
+  --binary "$CARGO_TARGET_DIR/profiling/bench-sendeth" \
+  --db-dir /mnt/ssd/fafo-benchmark-data --size medium --token eth \
+  --executor occ --occ-execution-workers 7 --occ-persistence-workers 2 \
+  --generator hotn --contention-degree 0.0 --skew 10 -n 3 \
+  --filename "results/occ-e7-p2-$(date -u +%Y%m%dT%H%M%SZ).log"
+```
+
+Compare 8/1, 7/2, and 6/3 for a fixed nine-thread background budget. Worker
+counts are logged and saved in replay JSON metrics; repeated-run summaries also
+record requested overrides and effective counts per run. OCC sweep CSVs include
+execution/persistence count columns (blank when an older binary supplies no
+counts and no overrides were requested). Defaults and FAFO
+execution/storage settings are unchanged. Multiple submitters preserve FIFO
+bytecode preparation and task registration, then overlap QMDB submission using
+its existing out-of-order readiness support. All submitters drain before block
+completion. Persistence diagnostic totals sum overlapping workers; they are not
+additional block elapsed time. Use `OCC_TIMINGS=0` for baseline throughput.

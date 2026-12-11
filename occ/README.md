@@ -95,8 +95,33 @@ one framer, and one coordinator). Shared QMDB/CodeDB workers are additional.
 persistence when it is at least two. With `workers = 1`, persistence runs inline
 on the coordinator and the single execution worker remains available.
 `execution_workers()` and `persistence_workers()` expose the allocation.
+Explicit allocations use `OccConfig::with_worker_counts(execution, persistence)`.
+This preserves the legacy meaning of `workers`; `persistence_worker_count: None`
+keeps the old automatic reservation. An explicit zero submits inline while
+retaining the requested execution parallelism.
 Use the same process affinity/container limits for later comparisons. This
 crate does not alter CPU affinity or impose a memory quota on either executor.
+
+The Rust CLI, `run.sh`, `run_benchmarks.py`, `run_contention_sweep.py`, and
+`run_ram_contention_sweeps.py` accept `--occ-execution-workers N` (alias
+`--occ-workers`) and `--occ-persistence-workers N`. Execution counts must be
+positive; persistence counts may be zero. Omitted values retain the original
+100 execution / 1 persistence defaults. The coordinator and QMDB threads are
+additional; specifying more persistence workers does not implicitly reduce the
+explicit execution count. For a fixed background budget of nine, compare 8/1,
+7/2 and 6/3. These options require OCC; combined RAM sweeps apply them to OCC
+only. Serial and FAFO allocation are unaffected. Effective counts are logged
+and recorded as `occ.execution_workers` / `occ.persistence_workers` gauges.
+
+With multiple persistence workers, bytecode append and task registration pass
+through a FIFO preparation gate; each worker then fetches previous entries and
+submits its registered task independently. Only accepted changes enter this
+path. QMDB's existing out-of-order task readiness handling preserves update
+order. The queue remains bounded, and every worker is joined before end-block
+submission or overlay compaction, including on scheduler errors. A preparation
+failure cancels and wakes gate waiters. The one-worker default retains FIFO
+submission without the extra gate. Timing stages are summed across persistence
+workers and overlap each other, so they must not be added to block elapsed time.
 
 ## Execution and state
 
@@ -162,10 +187,11 @@ remains invisible. Baseline values are installed before persistence can alter
 QMDB. Validation still checks actual full-key versions in input order.
 
 Accepted batches enter a bounded FIFO persistence queue after publication.
-The reserved worker appends bytecode, registers the original QMDB task, fetches
-previous entries, and submits it to the updater in the same task order. The
-queue holds at most `ceil(window / persistence_batch_size)` batches (at least
-one), plus the batch in progress. The worker is joined before end-block
+By default the reserved worker appends bytecode, registers the original QMDB
+task, fetches previous entries, and submits it in FIFO order. Multiple workers
+retain ordered preparation but can submit readiness out of order. The queue
+holds at most `ceil(window / persistence_batch_size)` batches (at least one),
+plus one in progress per persistence worker. All workers are joined before end-block
 submission, compaction, or return, including when scheduling fails. The final
 flush still drains QMDB. Created bytecode and QMDB changes are submitted only
 after validation. Storage deletions retain versioned tombstones. Old snapshot versions are reclaimed after workers finish.

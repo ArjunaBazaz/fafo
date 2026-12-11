@@ -173,6 +173,12 @@ fn main() {
     let run_start_ts = Utc::now();
     let metrics_recorder = utils::MetricsRecorder::new();
     let args = cli::BenchmarkCli::parse();
+    if args.executor != cli::Executor::Occ
+        && (args.occ_execution_workers.is_some() || args.occ_persistence_workers.is_some())
+    {
+        eprintln!("OCC worker options require --executor occ");
+        std::process::exit(2);
+    }
     if args.workload != "token" && args.workload != "eth" {
         panic!("Invalid workload: {}", args.workload);
     }

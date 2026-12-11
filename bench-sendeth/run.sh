@@ -25,6 +25,7 @@ show_help() {
   cat <<EOF
 Usage: $0 [--db-dir DIR] [--size fast|medium|full|BITS] [--token eth|token]
           [--executor fafo|occ|serial] (default: fafo)
+          [--occ-execution-workers N] [--occ-persistence-workers N]
           [--generator simple|static|hotn|none|replay] [--contention-degree X]
           [--skew Y] [--txns-json PATH] [--txn-filter STR]
 
@@ -46,6 +47,7 @@ DB_DIR="/tmp/QMDB"
 SIZE="medium"           # fast | medium | full | <bits>
 TOKEN="eth"             # eth | token
 EXECUTOR=""             # omitted preserves the original FAFO command
+OCC_FLAGS=()
 GENERATOR="none"      # simple | static | hotn | none | replay
 CONTENTION_DEGREE="0.1"
 SKEW="0.00001"
@@ -60,6 +62,8 @@ while [[ $# -gt 0 ]]; do
     --size)   SIZE="$2"; shift 2 ;;
     --token)  TOKEN="$2"; shift 2 ;;
     --executor) EXECUTOR="$2"; shift 2 ;;
+    --occ-execution-workers|--occ-workers) OCC_FLAGS+=(--occ-execution-workers "$2"); shift 2 ;;
+    --occ-persistence-workers) OCC_FLAGS+=(--occ-persistence-workers "$2"); shift 2 ;;
     --generator) GENERATOR="$2"; shift 2 ;;
     --contention-degree) CONTENTION_DEGREE="$2"; shift 2 ;;
     --skew)   SKEW="$2"; HOTN="$2"; shift 2 ;;
@@ -74,6 +78,11 @@ case "$EXECUTOR" in
   ""|fafo|occ|serial) ;;
   *) echo "Invalid --executor '$EXECUTOR': expected fafo, occ or serial" >&2; exit 1 ;;
 esac
+
+if [[ ${#OCC_FLAGS[@]} -gt 0 && "$EXECUTOR" != occ ]]; then
+  echo "OCC worker options require --executor occ" >&2
+  exit 1
+fi
 
 # Map SIZE -> ENTRY_COUNT_BITS
 if [[ "$SIZE" =~ ^[0-9]+$ ]]; then
@@ -228,7 +237,7 @@ fi
 
 # 4. replay-workload
 echo "=== replay-workload (${BLOCKS_FILE##*/}) ==="
-"${CMD_PREFIX[@]}" replay-workload --blocks-workload-filename "$BLOCKS_FILE"
+"${CMD_PREFIX[@]}" "${OCC_FLAGS[@]}" replay-workload --blocks-workload-filename "$BLOCKS_FILE"
 
 # If replay generator enabled, ensure txns-json exists
 # (moved to earlier check before preparation)

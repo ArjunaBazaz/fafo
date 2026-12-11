@@ -318,6 +318,17 @@ fn reverted_contract_changes_are_not_published() {
 }
 
 fn persisted_run(workers: usize, window: usize, timings_enabled: bool) -> Vec<[u8; 32]> {
+    persisted_run_config(
+        OccConfig {
+            workers,
+            window,
+            ..OccConfig::default()
+        },
+        timings_enabled,
+    )
+}
+
+fn persisted_run_config(occ_config: OccConfig, timings_enabled: bool) -> Vec<[u8; 32]> {
     use exepipe_common::acc_data::decode_account_info_from_bz;
     use qmdb::entryfile::readbuf::ReadBuf;
     let temp = tempfile::tempdir().unwrap();
@@ -348,16 +359,7 @@ fn persisted_run(workers: usize, window: usize, timings_enabled: bool) -> Vec<[u
         )],
     );
     ads.flush();
-    let mut executor = OccExecutor::new(
-        ads,
-        dir,
-        OccConfig {
-            workers,
-            window,
-            ..OccConfig::default()
-        },
-    )
-    .unwrap();
+    let mut executor = OccExecutor::new(ads, dir, occ_config).unwrap();
     executor.set_timings_enabled(timings_enabled);
     let block = |height| {
         Block::new(
@@ -444,7 +446,13 @@ fn persisted_run(workers: usize, window: usize, timings_enabled: bool) -> Vec<[u
 #[test]
 #[serial_test::serial]
 fn qmdb_commits_match_serial_across_blocks_and_overlay_flush() {
-    assert_eq!(persisted_run(1, 1, false), persisted_run(2, 4, false));
+    let expected = persisted_run(1, 1, false);
+    assert_eq!(expected, persisted_run(2, 4, false));
+    for persistence in [0, 2, 4] {
+        let mut config = OccConfig::with_worker_counts(3, persistence).unwrap();
+        config.window = 7;
+        assert_eq!(expected, persisted_run_config(config, true));
+    }
 }
 
 #[test]
@@ -589,6 +597,14 @@ fn persistence_reservation_keeps_the_original_thread_budget() {
     }
     assert_eq!(OccConfig::default().execution_workers(), 100);
     assert_eq!(OccConfig::default().persistence_workers(), 1);
+    for persistence in [0, 1, 2, 4] {
+        let config = OccConfig::with_worker_counts(8, persistence).unwrap();
+        assert_eq!(config.execution_workers(), 8);
+        assert_eq!(config.persistence_workers(), persistence);
+        assert_eq!(config.workers, 8 + persistence);
+    }
+    assert!(OccConfig::with_worker_counts(0, 1).is_err());
+    assert!(OccConfig::with_worker_counts(usize::MAX, 1).is_err());
 }
 
 #[test]

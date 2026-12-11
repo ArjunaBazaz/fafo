@@ -20,6 +20,7 @@ import run_benchmarks as runner
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    runner.add_occ_worker_args(parser)
     parser.add_argument("--executor", choices=("fafo", "occ", "serial"), required=True)
     parser.add_argument("--size", choices=("fast", "medium", "full"), required=True)
     parser.add_argument("--skew", type=int, default=10,
@@ -32,6 +33,7 @@ def parse_args(argv=None):
     parser.add_argument("--binary", type=Path,
                         help="use an existing executable; otherwise build release once")
     args = parser.parse_args(argv)
+    runner.validate_occ_workers(args, parser)
     if args.runs < 1:
         parser.error("n must be at least 1")
     account_count = 1 << {"fast": 18, "medium": 26, "full": 30}[args.size]
@@ -95,6 +97,7 @@ def main(argv=None):
               "average_throughput_tx_per_sec", "stddev_throughput_tx_per_sec"]
     if args.executor == "occ":
         fields.extend(["average_attempt_abort_rate_pct", "stddev_attempt_abort_rate_pct"])
+        fields.extend(["occ_execution_workers", "occ_persistence_workers"])
     try:
         # Raw logs and JSON are scratch data, never mixed into the requested CSV.
         with tempfile.TemporaryDirectory(prefix="fafo-contention-sweep-") as scratch:
@@ -127,7 +130,7 @@ def main(argv=None):
                                   "(initializing database if needed)...", flush=True)
                             artifacts = scratch / f"contention-{contention}"
                             artifacts.mkdir()
-                            repeat_args = runner.parse_args([
+                            repeat_args = runner.parse_args(runner.occ_worker_flags(args) + [
                                 "--executor", args.executor, "--size", args.size,
                                 "--db-dir", str(args.db_dir.expanduser().resolve()),
                                 "--binary", str(binary), "--token", "eth",
@@ -138,8 +141,13 @@ def main(argv=None):
                             if runner.execute(repeat_args, log, artifacts):
                                 raise RuntimeError(f"contention={contention} failed")
                             report = json.loads((artifacts / "summary.json").read_text(encoding="utf-8"))
-                            writer.writerow(averaged_row(report, args.executor, args.size, contention,
-                                                         args.skew, args.runs))
+                            row = averaged_row(report, args.executor, args.size, contention,
+                                               args.skew, args.runs)
+                            if args.executor == "occ":
+                                for kind in ("execution", "persistence"):
+                                    key = f"occ_{kind}_workers"
+                                    row[key] = report["runs"][0].get(key, getattr(args, key))
+                            writer.writerow(row)
                             destination.flush()
                 finally:
                     if previous_timings is None:

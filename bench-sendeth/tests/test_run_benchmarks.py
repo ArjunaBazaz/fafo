@@ -95,7 +95,7 @@ class RepeatedBenchmarkTests(unittest.TestCase):
         self.output = self.root / "results log.txt"
         self.artifacts = Path(str(self.output) + ".runs")
 
-    def invoke(self, executor="occ", env=None, use_prebuilt=True):
+    def invoke(self, executor="occ", env=None, use_prebuilt=True, worker_flags=()):
         command = [sys.executable, str(SCRIPT)]
         if use_prebuilt:
             command += ["--binary", str(self.binary)]
@@ -104,11 +104,20 @@ class RepeatedBenchmarkTests(unittest.TestCase):
             "--generator", "hotn", "--contention-degree", "0.2", "--skew", "10",
             "--executor", executor, "-n", "2", "--filename", str(self.output),
         ]
+        command += list(worker_flags)
         return subprocess.run(command, env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def summary(self):
         return json.loads((self.artifacts / "summary.json").read_text())
+
+    def test_explicit_workers_are_forwarded_and_recorded(self):
+        result = self.invoke(worker_flags=["--occ-execution-workers", "7", "--occ-persistence-workers", "2"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.summary()["requested_occ_workers"], {"execution": 7, "persistence": 2})
+        log = self.output.read_text()
+        self.assertIn("--occ-execution-workers 7", log)
+        self.assertIn("--occ-persistence-workers 2", log)
 
     def test_occ_runs_preserve_logs_and_use_correct_abort_denominator(self):
         result = self.invoke()
@@ -191,6 +200,15 @@ class RepeatedBenchmarkTests(unittest.TestCase):
 
 
 class AggregationTests(unittest.TestCase):
+    def test_worker_options_validation_and_inline_mode(self):
+        base = ["--executor", "occ", "-n", "1", "--filename", "unused.log"]
+        args = RUNNER.parse_args(base + ["--occ-workers", "8", "--occ-persistence-workers", "0"])
+        self.assertEqual(RUNNER.occ_worker_flags(args), ["--occ-execution-workers", "8", "--occ-persistence-workers", "0"])
+        for extra in (["--occ-execution-workers", "0"], ["--occ-persistence-workers", "-1"],
+                      ["--executor", "fafo", "--occ-workers", "8"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                RUNNER.parse_args(base + extra)
+
     def test_cpu_percent_is_weighted_by_wall_time(self):
         records = [
             {"wall_seconds": 1, "user_cpu_seconds": 1, "system_cpu_seconds": 1,

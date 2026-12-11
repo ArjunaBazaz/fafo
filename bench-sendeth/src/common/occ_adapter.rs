@@ -21,13 +21,28 @@ pub enum SelectedExecutor {
 }
 
 impl SelectedExecutor {
-    pub fn new(selection: Executor, ads: AdsWrap<ExeTask>, dir: &str) -> Self {
+    pub fn new(
+        selection: Executor,
+        ads: AdsWrap<ExeTask>,
+        dir: &str,
+        execution_workers: Option<usize>,
+        persistence_workers: Option<usize>,
+    ) -> Self {
         match selection {
             Executor::Fafo => Self::Fafo(ExePipe::new(ads, dir)),
             Executor::Serial => Self::Serial(super::serial_adapter::new(ads, dir)),
             Executor::Occ => {
-                let mut executor =
-                    OccExecutor::new(ads, dir, OccConfig::default()).expect("initialize OCC");
+                let default = OccConfig::default();
+                let config = OccConfig::with_worker_counts(
+                    execution_workers.unwrap_or(default.execution_workers()),
+                    persistence_workers.unwrap_or(default.persistence_workers()),
+                )
+                .expect("valid OCC worker counts");
+                log::info!("OCC allocation: {} execution workers, {} persistence workers, one coordinator, window={}",
+                    config.execution_workers(), config.persistence_workers(), config.window);
+                metrics::gauge!("occ.execution_workers").set(config.execution_workers() as f64);
+                metrics::gauge!("occ.persistence_workers").set(config.persistence_workers() as f64);
+                let mut executor = OccExecutor::new(ads, dir, config).expect("initialize OCC");
                 executor.set_timings_enabled(std::env::var("OCC_TIMINGS").as_deref() == Ok("1"));
                 Self::Occ(executor)
             }

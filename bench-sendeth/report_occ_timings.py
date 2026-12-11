@@ -70,6 +70,7 @@ def report(paths):
           f"publication acquisitions: {int(value('coordinator_publish_count'))}")
     if "persistence_worker_ns" in totals:
         print("\nPersistence stages overlap the scheduler when the background worker is enabled.")
+        print("With multiple persistence workers, stage totals are sums that overlap each other.")
         print("Queue send is included in callback time; final drain is included in finalize time.")
         for label, key in (
             ("Queue send (includes backpressure)", "persistence_enqueue_ns"),

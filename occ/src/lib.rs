@@ -37,6 +37,8 @@ pub struct OccConfig {
     /// Background thread budget. With two or more, one is reserved for ordered
     /// persistence; the rest execute speculative attempts. Caller coordinates.
     pub workers: usize,
+    /// Explicit persistence allocation within `workers`; None keeps legacy defaults.
+    pub persistence_worker_count: Option<usize>,
     /// Maximum number of transactions submitted but not yet committed.
     pub window: usize,
     /// Persistence grouping only; validation/commit remain per transaction.
@@ -47,6 +49,7 @@ impl Default for OccConfig {
     fn default() -> Self {
         Self {
             workers: 101,
+            persistence_worker_count: None,
             window: 128,
             persistence_batch_size: exepipe::dispatcher::def::TX_IN_TASK,
         }
@@ -55,11 +58,26 @@ impl Default for OccConfig {
 
 impl OccConfig {
     pub fn execution_workers(&self) -> usize {
-        self.workers.saturating_sub(usize::from(self.workers > 1))
+        self.workers.saturating_sub(self.persistence_workers())
     }
 
     pub fn persistence_workers(&self) -> usize {
-        usize::from(self.workers > 1)
+        self.persistence_worker_count
+            .unwrap_or(usize::from(self.workers > 1))
+    }
+
+    /// Counts are explicit: execution workers plus persistence workers; caller coordinates.
+    /// Zero persistence workers submits inline without reducing execution parallelism.
+    pub fn with_worker_counts(execution: usize, persistence: usize) -> Result<Self> {
+        ensure!(execution > 0, "OCC execution workers must be positive");
+        let workers = execution
+            .checked_add(persistence)
+            .ok_or_else(|| anyhow::anyhow!("OCC worker count overflow"))?;
+        Ok(Self {
+            workers,
+            persistence_worker_count: Some(persistence),
+            ..Self::default()
+        })
     }
 
     /// Includes the calling coordinator; shared storage threads are additional.
@@ -114,6 +132,10 @@ impl OccExecutor {
     /// FAFO executor or another writer concurrently against the same database.
     pub fn new(ads: AdsWrap<ExeTask>, dir: &str, config: OccConfig) -> Result<Self> {
         ensure!(config.workers > 0, "OCC workers must be positive");
+        ensure!(
+            config.execution_workers() > 0,
+            "OCC needs at least one execution worker"
+        );
         ensure!(config.window > 0, "OCC window must be positive");
         ensure!(
             config.persistence_batch_size > 0,
@@ -230,7 +252,7 @@ impl OccExecutor {
             &self.code_db,
             &manager,
             height,
-            self.config.persistence_workers() > 0,
+            self.config.persistence_workers(),
             self.config.window.div_ceil(batch_size),
             self.timings_enabled,
             |send| {
@@ -327,6 +349,15 @@ impl OccExecutor {
         if let Some(timing) = timing.as_mut() {
             timing.task_build_ns += build_clock.elapsed_ns();
         }
+        Self::submit_registered_task(ads, task_id, timing);
+    }
+
+    pub(crate) fn submit_registered_task<T: ADS>(
+        ads: &T,
+        task_id: i64,
+        mut timing: Option<&mut PersistenceTimings>,
+    ) {
+        let enabled = timing.is_some();
         let prefetch_clock = Clock::start(enabled);
         ads.fetch_prev_entries(task_id);
         if let Some(timing) = timing.as_mut() {

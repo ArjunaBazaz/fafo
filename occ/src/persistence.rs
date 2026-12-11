@@ -1,4 +1,5 @@
-//! Ordered persistence behind a bounded queue. This worker is reserved from the
+//! Ordered preparation and configurable submission workers behind a bounded queue.
+//! Persistence workers are reserved from the
 //! executor's existing thread budget, rather than added on top of it.
 use super::attempt::Attempt;
 use super::state::ReadSet;
@@ -7,10 +8,18 @@ use super::{ExeTask, OccExecutor};
 use anyhow::{anyhow, Result};
 use codedb::CodeDB;
 use crossbeam::channel::bounded;
+use parking_lot::{Condvar, Mutex};
 use qmdb::tasks::{taskid::join_task_id, TasksManager};
 use qmdb::utils::changeset::ChangeSet;
 use qmdb::ADS;
 use revm::{primitives::Address, state::Bytecode};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+#[derive(Default)]
+struct PreparationOrder {
+    next: Mutex<(usize, bool)>,
+    ready: Condvar,
+}
 
 pub(crate) struct Batch {
     pub index: usize,
@@ -23,30 +32,60 @@ pub(crate) struct Batch {
 
 impl Batch {
     fn persist<T: ADS>(
-        self,
+        mut self,
         ads: &T,
         code_db: &CodeDB,
         manager: &TasksManager<ExeTask>,
         height: i64,
         enabled: bool,
         timing: &mut PersistenceTimings,
+        order: Option<&PreparationOrder>,
     ) -> Result<()> {
         let total = Clock::start(enabled);
-        let code_clock = Clock::start(enabled);
-        for (address, code) in self.codes {
-            code_db.append(&address, code, join_task_id(height, self.index, false))?;
+        let index = self.index;
+        let task_id = join_task_id(height, index, false);
+        // Keep bytecode append and registration FIFO. QMDB submission may then
+        // overlap: its updaters already handle out-of-order readiness notifications.
+        let mut prepare = || -> Result<()> {
+            let code_clock = Clock::start(enabled);
+            for (address, code) in std::mem::take(&mut self.codes) {
+                code_db.append(&address, code, task_id)?;
+            }
+            timing.code_ns += code_clock.elapsed_ns();
+            let build_clock = Clock::start(enabled);
+            let mut task = ExeTask::new(Vec::new());
+            task.set_change_sets(std::sync::Arc::new(std::mem::take(&mut self.changes)));
+            manager.set_task(index, task);
+            let elapsed = build_clock.elapsed_ns();
+            timing.task_build_ns += elapsed;
+            timing.task_ns += elapsed;
+            Ok(())
+        };
+        if let Some(order) = order {
+            let mut next = order.next.lock();
+            while next.0 != index && !next.1 {
+                order.ready.wait(&mut next);
+            }
+            if next.1 {
+                return Err(anyhow!("OCC persistence preparation cancelled"));
+            }
+            // Notify every waiter on both ordinary errors and panics, so an
+            // incomplete earlier batch cannot strand later workers at the gate.
+            let result = catch_unwind(AssertUnwindSafe(prepare))
+                .map_err(|_| anyhow!("OCC persistence preparation panicked"))
+                .and_then(|result| result);
+            if result.is_ok() {
+                next.0 += 1;
+            } else {
+                next.1 = true;
+            }
+            order.ready.notify_all();
+            result?;
+        } else {
+            prepare()?;
         }
-        timing.code_ns += code_clock.elapsed_ns();
         let task_clock = Clock::start(enabled);
-        OccExecutor::send_task_with_timings(
-            ads,
-            manager,
-            height,
-            self.index,
-            false,
-            self.changes,
-            enabled.then_some(&mut *timing),
-        );
+        OccExecutor::submit_registered_task(ads, task_id, enabled.then_some(&mut *timing));
         timing.task_ns += task_clock.elapsed_ns();
         let cleanup_clock = Clock::start(enabled);
         drop(self.retired);
@@ -56,37 +95,68 @@ impl Batch {
     }
 }
 
-/// Always join the persister, including on scheduler errors. Registration,
-/// prefetch and updater submission retain their original FIFO task order.
+/// Always join every persister, including on errors. Preparation stays FIFO;
+/// with multiple workers, readiness submissions may complete out of order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run<T: ADS, R>(
     ads: &T,
     code_db: &CodeDB,
     manager: &TasksManager<ExeTask>,
     height: i64,
-    background: bool,
+    workers: usize,
     capacity: usize,
     enabled: bool,
     schedule: impl FnOnce(&mut (dyn FnMut(Batch) -> Result<()> + Send)) -> Result<R>,
 ) -> Result<(R, PersistenceTimings)> {
-    if !background {
+    if workers == 0 {
         let mut timing = PersistenceTimings::default();
         let result = schedule(&mut |batch| {
-            batch.persist(ads, code_db, manager, height, enabled, &mut timing)
+            batch.persist(ads, code_db, manager, height, enabled, &mut timing, None)
         })?;
         return Ok((result, timing));
     }
+    let order = PreparationOrder::default();
     std::thread::scope(|scope| {
         let (sender, receiver) = bounded::<Batch>(capacity.max(1));
-        let worker = std::thread::Builder::new()
-            .name("occ-persistence".into())
-            .spawn_scoped(scope, move || {
-                let mut timing = PersistenceTimings::default();
-                for batch in receiver {
-                    batch.persist(ads, code_db, manager, height, enabled, &mut timing)?;
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let worker_receiver = receiver.clone();
+            let order = &order;
+            let worker = std::thread::Builder::new()
+                .name(if workers == 1 {
+                    "occ-persistence".into()
+                } else {
+                    format!("occ-persist-{index}")
+                })
+                .spawn_scoped(scope, move || {
+                    let mut timing = PersistenceTimings::default();
+                    for batch in worker_receiver {
+                        batch.persist(
+                            ads,
+                            code_db,
+                            manager,
+                            height,
+                            enabled,
+                            &mut timing,
+                            (workers > 1).then_some(order),
+                        )?;
+                    }
+                    Ok::<_, anyhow::Error>(timing)
+                });
+            match worker {
+                Ok(worker) => handles.push(worker),
+                Err(error) => {
+                    drop(sender);
+                    drop(receiver);
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(error.into());
                 }
-                Ok::<_, anyhow::Error>(timing)
-            })?;
+            }
+        }
+        // A disconnected worker set must disconnect the sender too.
+        drop(receiver);
         let mut enqueue_ns = 0;
         let result = schedule(&mut |batch| {
             let clock = Clock::start(enabled);
@@ -96,11 +166,35 @@ pub(crate) fn run<T: ADS, R>(
         });
         let drain_clock = Clock::start(enabled);
         drop(sender);
-        let mut timing = worker
-            .join()
-            .map_err(|_| anyhow!("OCC persistence worker panicked"))??;
+        let mut timing = PersistenceTimings::default();
+        let mut failure = None;
+        for worker in handles {
+            match worker
+                .join()
+                .map_err(|_| anyhow!("OCC persistence worker panicked"))
+                .and_then(|r| r)
+            {
+                Ok(part) => {
+                    timing.worker_ns += part.worker_ns;
+                    timing.code_ns += part.code_ns;
+                    timing.task_ns += part.task_ns;
+                    timing.task_build_ns += part.task_build_ns;
+                    timing.prefetch_ns += part.prefetch_ns;
+                    timing.updater_ns += part.updater_ns;
+                    timing.cleanup_ns += part.cleanup_ns;
+                }
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
         timing.enqueue_ns = enqueue_ns;
         timing.drain_ns = drain_clock.elapsed_ns();
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok((result?, timing))
     })
 }
@@ -123,14 +217,14 @@ mod tests {
     fn scheduling_errors_still_drain_already_accepted_batches() {
         let temp = tempfile::tempdir().unwrap();
         let code_db = CodeDB::new(temp.path().to_str().unwrap(), -1, 4096, 1024 * 1024);
-        for background in [false, true] {
+        for workers in [0, 1, 2, 4] {
             let manager = TasksManager::with_size(9);
             let result: Result<((), _)> = run(
                 &MockADS::new(),
                 &code_db,
                 &manager,
                 1,
-                background,
+                workers,
                 1,
                 true,
                 |send| {
@@ -161,6 +255,103 @@ mod tests {
         }
     }
 
+    struct OverlapADS {
+        manager: std::sync::Arc<TasksManager<ExeTask>>,
+        second_done: (
+            crossbeam::channel::Sender<()>,
+            crossbeam::channel::Receiver<()>,
+        ),
+        completed: Mutex<Vec<usize>>,
+    }
+
+    impl ADS for OverlapADS {
+        fn read_entry(
+            &self,
+            _: i64,
+            _: &[u8],
+            _: &[u8],
+            _: &mut qmdb::entryfile::readbuf::ReadBuf,
+        ) -> i64 {
+            0
+        }
+        fn read_entry_with_uring(
+            &self,
+            h: i64,
+            hash: &[u8],
+            key: &[u8],
+            buf: &mut qmdb::entryfile::readbuf::ReadBuf,
+        ) -> i64 {
+            self.read_entry(h, hash, key, buf)
+        }
+        fn warmup(&self, _: i64, _: &[u8]) {}
+        fn add_task(&self, _: i64) {}
+        fn fetch_prev_entries(&self, _: i64) {}
+        fn insert_extra_data(&self, _: i64, _: String) {}
+        fn get_root_hash_of_height(&self, _: i64) -> [u8; 32] {
+            [0; 32]
+        }
+        fn add_task_to_updater(&self, task_id: i64) {
+            let (_, index) = qmdb::tasks::taskid::split_task_id(task_id);
+            let index = index as usize;
+            assert!(self.manager.task_for_read(index).is_some());
+            if index == 1 {
+                assert!(self.manager.task_for_read(0).is_some());
+            }
+            if index == 0 {
+                self.second_done
+                    .1
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("second worker must submit while first is blocked");
+            }
+            self.completed.lock().push(index);
+            if index == 1 {
+                self.second_done.0.send(()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_submission_can_finish_out_of_order_after_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let code_db = CodeDB::new(temp.path().to_str().unwrap(), -1, 4096, 1024 * 1024);
+        let manager = std::sync::Arc::new(TasksManager::with_size(2));
+        let ads = OverlapADS {
+            manager: manager.clone(),
+            second_done: bounded(1),
+            completed: Mutex::new(Vec::new()),
+        };
+        run(&ads, &code_db, &manager, 1, 2, 1, true, |send| {
+            send(empty_batch(0))?;
+            send(empty_batch(1))
+        })
+        .unwrap();
+        assert_eq!(*ads.completed.lock(), vec![1, 0]);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn preparation_failure_cancels_waiting_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let code_db = CodeDB::new(temp.path().to_str().unwrap(), -1, 4096, 1024 * 1024);
+        let manager = TasksManager::with_size(0);
+        let result = run(
+            &MockADS::new(),
+            &code_db,
+            &manager,
+            1,
+            3,
+            1,
+            false,
+            |send| {
+                for index in 0..10 {
+                    send(empty_batch(index))?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+    }
+
     #[test]
     #[cfg(panic = "unwind")]
     fn worker_panics_disconnect_a_full_queue_and_return_an_error() {
@@ -173,7 +364,7 @@ mod tests {
             &code_db,
             &manager,
             1,
-            true,
+            1,
             1,
             false,
             |send| {

@@ -53,7 +53,7 @@ class RamContentionSweepTests(unittest.TestCase):
         self.binary.write_text(source, encoding="utf-8")
         self.binary.chmod(0o755)
 
-    def invoke(self, executor=None, **extra_env):
+    def invoke(self, executor=None, worker_flags=(), **extra_env):
         command = [
             sys.executable, "-B", str(SCRIPT), "--binary", str(self.binary),
             "--size", "fast", "--skew", "30", "-n", "2",
@@ -62,12 +62,24 @@ class RamContentionSweepTests(unittest.TestCase):
         ]
         if executor is not None:
             command += ["--executor", executor]
+        command += list(worker_flags)
         return subprocess.run(command, env=dict(os.environ, RAM_SWEEP_CALLS=str(self.calls), OCC_TIMINGS="1", **extra_env),
             text=True, capture_output=True)
 
     def rows(self):
         with self.output.open(newline="", encoding="utf-8") as source:
             return list(csv.DictReader(source))
+
+    def test_worker_options_apply_only_to_occ_in_combined_sweep(self):
+        result = self.invoke(worker_flags=["--occ-execution-workers", "7", "--occ-persistence-workers", "2"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = [json.loads(line)["args"] for line in self.calls.read_text().splitlines()]
+        for args in calls:
+            if "replay-workload" in args and args[args.index("--executor") + 1] == "occ":
+                self.assertEqual(args[args.index("--occ-execution-workers") + 1], "7")
+                self.assertEqual(args[args.index("--occ-persistence-workers") + 1], "2")
+            else:
+                self.assertNotIn("--occ-execution-workers", args)
 
     def test_occ_then_fafo_have_matching_parameters_and_combined_statistics(self):
         result = self.invoke()

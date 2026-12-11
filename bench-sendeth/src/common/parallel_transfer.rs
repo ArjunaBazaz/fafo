@@ -179,7 +179,13 @@ pub fn parallel_transfer(
     let start_height = ads.get_metadb().read().get_curr_height();
     debug!("start_height={}", start_height);
 
-    let mut pipe = super::occ_adapter::SelectedExecutor::new(args.executor, ads, dir);
+    let mut pipe = super::occ_adapter::SelectedExecutor::new(
+        args.executor,
+        ads,
+        dir,
+        args.occ_execution_workers,
+        args.occ_persistence_workers,
+    );
 
     let blk_file = File::options()
         .read(true)

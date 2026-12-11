@@ -19,6 +19,7 @@ import run_contention_sweep as sweep
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    sweep.runner.add_occ_worker_args(parser)
     parser.add_argument("--executor", choices=("both", "occ", "fafo", "serial"), default="both",
                         help="executor to sweep; default: both (OCC then FAFO)")
     parser.add_argument("--size", choices=("fast", "medium", "full"), default="medium")
@@ -32,6 +33,7 @@ def parse_args(argv=None):
     parser.add_argument("--filename", "--output", "-o", type=Path, required=True,
                         help="new combined CSV, preferably on SSD")
     args = parser.parse_args(argv)
+    sweep.runner.validate_occ_workers(args, parser)
     # Keep size, hot-account and run-count validation identical to the sweep.
     sweep.parse_args(["--executor", "occ", "--size", args.size, "--skew", str(args.skew),
                       "-n", str(args.runs), "--filename", str(args.filename)])
@@ -119,7 +121,7 @@ def main(argv=None):
                                 "--binary", str(binary), "--executor", executor,
                                 "--size", args.size, "--skew", str(args.skew), "-n", str(args.runs),
                                 "--db-dir", str(ram), "--filename", str(stage_csv),
-                            ], console, env)
+                            ] + runner.occ_worker_flags(args, executor), console, env)
                         except (RuntimeError, KeyboardInterrupt) as failed:
                             error = failed
                         # Preserve completed contention rows even if a later

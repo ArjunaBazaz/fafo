@@ -39,7 +39,7 @@ class ContentionSweepTests(unittest.TestCase):
         self.output = self.root / "averages.csv"
         self.calls = self.root / "calls.jsonl"
 
-    def invoke(self, executor="occ", size="fast", skew=None, runs=None, runs_flag="-n", **extra_env):
+    def invoke(self, executor="occ", size="fast", skew=None, runs=None, runs_flag="-n", worker_flags=(), **extra_env):
         command = [
             sys.executable, "-B", str(SCRIPT), "--executor", executor, "--size", size,
             "--filename", str(self.output), "--db-dir", str(self.root / "database"),
@@ -49,12 +49,27 @@ class ContentionSweepTests(unittest.TestCase):
             command += ["--skew", str(skew)]
         if runs is not None:
             command += [runs_flag, str(runs)]
+        command += list(worker_flags)
         return subprocess.run(command, env=dict(os.environ, SWEEP_TEST_CALLS=str(self.calls), OCC_TIMINGS="1", **extra_env),
             text=True, capture_output=True)
 
     def rows(self):
         with self.output.open(newline="", encoding="utf-8") as source:
             return list(csv.DictReader(source))
+
+    def test_worker_options_reach_every_replay_only(self):
+        result = self.invoke(runs=1, worker_flags=["--occ-execution-workers", "7", "--occ-persistence-workers", "2"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(all(row["occ_execution_workers"] == "7" and row["occ_persistence_workers"] == "2"
+                            for row in self.rows()))
+        calls = [json.loads(line)["args"] for line in self.calls.read_text().splitlines()]
+        for args in calls:
+            if "replay-workload" in args:
+                self.assertEqual(args[args.index("--occ-execution-workers") + 1], "7")
+                self.assertEqual(args[args.index("--occ-persistence-workers") + 1], "2")
+            else:
+                self.assertNotIn("--occ-execution-workers", args)
+
 
     def test_ten_levels_two_runs_each_and_no_diagnostic_or_log_output_in_csv(self):
         result = self.invoke()

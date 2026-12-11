@@ -56,6 +56,16 @@ pub struct BenchmarkCli {
     #[serde(skip_serializing_if = "Executor::is_fafo")]
     pub executor: Executor,
 
+    /// OCC speculative execution threads (does not include persistence/coordinator).
+    #[arg(long, alias = "occ-workers", global = true, value_parser = positive_workers)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occ_execution_workers: Option<usize>,
+
+    /// OCC persistence submission threads; zero submits inline on the coordinator.
+    #[arg(long, global = true)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occ_persistence_workers: Option<usize>,
+
     /// Directory to store the database's persistent files
     #[arg(long, default_value = "/tmp/QMDB_bench_sendeth")]
     pub db_dir: String,
@@ -91,9 +101,50 @@ pub struct BenchmarkCli {
     pub txn_per_transfer_block: usize,
 }
 
+fn positive_workers(value: &str) -> Result<usize, String> {
+    let count = value
+        .parse::<usize>()
+        .map_err(|_| "expected a positive integer")?;
+    if count == 0 {
+        return Err("execution worker count must be positive".into());
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occ_worker_counts_parse_after_subcommand_and_reject_zero_execution() {
+        let args = BenchmarkCli::try_parse_from([
+            "bench-sendeth",
+            "--workload",
+            "eth",
+            "--executor",
+            "occ",
+            "replay-workload",
+            "--occ-execution-workers",
+            "7",
+            "--occ-persistence-workers",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(args.occ_execution_workers, Some(7));
+        assert_eq!(args.occ_persistence_workers, Some(2));
+        assert!(BenchmarkCli::try_parse_from([
+            "bench-sendeth",
+            "--workload",
+            "eth",
+            "--occ-execution-workers",
+            "0",
+        ])
+        .is_err());
+        let default = BenchmarkCli::try_parse_from(["bench-sendeth", "--workload", "eth"]).unwrap();
+        let json = serde_json::to_value(default).unwrap();
+        assert!(json.get("occ_execution_workers").is_none());
+        assert!(json.get("occ_persistence_workers").is_none());
+    }
 
     #[test]
     fn serial_selection_works_before_or_after_replay_subcommand() {
