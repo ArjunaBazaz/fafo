@@ -1,7 +1,7 @@
 //! Ordered preparation and configurable submission workers behind a bounded queue.
 //! Persistence workers are reserved from the
 //! executor's existing thread budget, rather than added on top of it.
-use super::attempt::Attempt;
+use super::attempt::{Attempt, Effects};
 use super::state::{PreparedPublication, ReadSet};
 use super::timing::{Clock, PersistenceTimings};
 use super::{ExeTask, OccExecutor};
@@ -10,9 +10,7 @@ use codedb::CodeDB;
 use crossbeam::channel::bounded;
 use parking_lot::{Condvar, Mutex};
 use qmdb::tasks::{taskid::join_task_id, TasksManager};
-use qmdb::utils::changeset::ChangeSet;
 use qmdb::ADS;
-use revm::{primitives::Address, state::Bytecode};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Default)]
@@ -23,14 +21,22 @@ struct PreparationOrder {
 
 pub(crate) struct Batch {
     pub index: usize,
-    pub changes: Vec<ChangeSet>,
-    pub codes: Vec<(Address, Bytecode)>,
+    // Keep encoder metadata intact until a persistence worker can consume it.
+    pub effects: Vec<Effects>,
     // Reclaim accepted read metadata and rejected speculative results away
     // from the ordered validator. The bounded queue also bounds this garbage.
     pub retired: Vec<(ReadSet, Option<PreparedPublication>, Option<Attempt>)>,
 }
 
 impl Batch {
+    pub fn new(index: usize, size: usize) -> Self {
+        Self {
+            index,
+            effects: Vec::with_capacity(size),
+            retired: Vec::with_capacity(size),
+        }
+    }
+
     fn persist<T: ADS>(
         mut self,
         ads: &T,
@@ -40,7 +46,7 @@ impl Batch {
         enabled: bool,
         timing: &mut PersistenceTimings,
         order: Option<&PreparationOrder>,
-    ) -> Result<()> {
+    ) -> Result<Self> {
         let total = Clock::start(enabled);
         let index = self.index;
         let task_id = join_task_id(height, index, false);
@@ -48,13 +54,27 @@ impl Batch {
         // overlap: its updaters already handle out-of-order readiness notifications.
         let mut prepare = || -> Result<()> {
             let code_clock = Clock::start(enabled);
-            for (address, code) in std::mem::take(&mut self.codes) {
-                code_db.append(&address, code, task_id)?;
+            for (_, _, _, codes, _, _) in &mut self.effects {
+                for (address, code) in codes.drain() {
+                    code_db.append(&address, code, task_id)?;
+                }
             }
             timing.code_ns += code_clock.elapsed_ns();
             let build_clock = Clock::start(enabled);
             let mut task = ExeTask::new(Vec::new());
-            task.set_change_sets(std::sync::Arc::new(std::mem::take(&mut self.changes)));
+            // QMDB owns this vector until it finishes the task. Allocate it
+            // here, rather than on the coordinator; only handoff buffers recycle.
+            let changes = self
+                .effects
+                .iter_mut()
+                .map(|effect| {
+                    std::mem::replace(
+                        &mut effect.0,
+                        qmdb::utils::changeset::ChangeSet::new_uninit(),
+                    )
+                })
+                .collect();
+            task.set_change_sets(std::sync::Arc::new(changes));
             manager.set_task(index, task);
             let elapsed = build_clock.elapsed_ns();
             timing.task_build_ns += elapsed;
@@ -88,10 +108,13 @@ impl Batch {
         OccExecutor::submit_registered_task(ads, task_id, enabled.then_some(&mut *timing));
         timing.task_ns += task_clock.elapsed_ns();
         let cleanup_clock = Clock::start(enabled);
-        drop(self.retired);
+        // Clear on the worker, retaining buffer capacity. This also destroys
+        // drained code-map allocations and unused encoder hash vectors here.
+        self.effects.clear();
+        self.retired.clear();
         timing.cleanup_ns += cleanup_clock.elapsed_ns();
         timing.worker_ns += total.elapsed_ns();
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -105,8 +128,9 @@ pub(crate) fn run<T: ADS, R>(
     height: i64,
     workers: usize,
     capacity: usize,
+    batch_size: usize,
     enabled: bool,
-    schedule: impl FnOnce(&mut (dyn FnMut(Batch) -> Result<()> + Send)) -> Result<R>,
+    schedule: impl FnOnce(&mut (dyn FnMut(Batch) -> Result<Batch> + Send)) -> Result<R>,
 ) -> Result<(R, PersistenceTimings)> {
     if workers == 0 {
         let mut timing = PersistenceTimings::default();
@@ -118,9 +142,21 @@ pub(crate) fn run<T: ADS, R>(
     let order = PreparationOrder::default();
     std::thread::scope(|scope| {
         let (sender, receiver) = bounded::<Batch>(capacity.max(1));
+        // Enough buffers for the queue and all active workers, in addition to
+        // the coordinator's current batch. Returning a cleared buffer never
+        // requires allocating or waiting on the coordinator.
+        let pool_size = capacity
+            .max(1)
+            .checked_add(workers)
+            .ok_or_else(|| anyhow!("OCC batch pool size overflow"))?;
+        let (recycle_sender, recycle_receiver) = bounded(pool_size);
+        for _ in 0..pool_size {
+            recycle_sender.send(Batch::new(0, batch_size)).unwrap();
+        }
         let mut handles = Vec::with_capacity(workers);
         for index in 0..workers {
             let worker_receiver = receiver.clone();
+            let recycle_sender = recycle_sender.clone();
             let order = &order;
             let worker = std::thread::Builder::new()
                 .name(if workers == 1 {
@@ -131,7 +167,7 @@ pub(crate) fn run<T: ADS, R>(
                 .spawn_scoped(scope, move || {
                     let mut timing = PersistenceTimings::default();
                     for batch in worker_receiver {
-                        batch.persist(
+                        let batch = batch.persist(
                             ads,
                             code_db,
                             manager,
@@ -140,6 +176,9 @@ pub(crate) fn run<T: ADS, R>(
                             &mut timing,
                             (workers > 1).then_some(order),
                         )?;
+                        // The pool is bounded. Ignore a disconnected/full pool
+                        // during teardown rather than blocking worker joins.
+                        let _ = recycle_sender.try_send(batch);
                     }
                     Ok::<_, anyhow::Error>(timing)
                 });
@@ -157,12 +196,20 @@ pub(crate) fn run<T: ADS, R>(
         }
         // A disconnected worker set must disconnect the sender too.
         drop(receiver);
+        drop(recycle_sender);
         let mut enqueue_ns = 0;
         let result = schedule(&mut |batch| {
             let clock = Clock::start(enabled);
-            let result = sender.send(batch);
+            let result = sender
+                .send(batch)
+                .map_err(|_| anyhow!("OCC persistence worker disconnected"))
+                .and_then(|_| {
+                    recycle_receiver
+                        .recv()
+                        .map_err(|_| anyhow!("OCC batch recycling disconnected"))
+                });
             enqueue_ns += clock.elapsed_ns();
-            result.map_err(|_| anyhow!("OCC persistence worker disconnected"))
+            result
         });
         let drain_clock = Clock::start(enabled);
         drop(sender);
@@ -203,13 +250,63 @@ pub(crate) fn run<T: ADS, R>(
 mod tests {
     use super::*;
     use exepipe::test_helper::MockADS;
+    use qmdb::utils::changeset::ChangeSet;
+    use revm::{primitives::Address, state::Bytecode};
+    use std::collections::{HashMap, HashSet};
 
     fn empty_batch(index: usize) -> Batch {
-        Batch {
-            index,
-            changes: Vec::new(),
-            codes: Vec::new(),
-            retired: Vec::new(),
+        Batch::new(index, 1)
+    }
+
+    #[test]
+    fn batch_buffers_recycle_with_bounded_allocations_and_clean_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let code_db = CodeDB::new(temp.path().to_str().unwrap(), -1, 4096, 1024 * 1024);
+        for workers in [0, 1, 4] {
+            let manager = TasksManager::with_size(100);
+            let mut allocations = HashSet::new();
+            run(
+                &MockADS::new(),
+                &code_db,
+                &manager,
+                1,
+                workers,
+                2,
+                4,
+                true,
+                |send| {
+                    let mut batch = Batch::new(0, 4);
+                    for index in 0..100 {
+                        assert!(batch.effects.is_empty());
+                        assert!(batch.retired.is_empty());
+                        assert!(batch.effects.capacity() >= 4);
+                        assert!(batch.retired.capacity() >= 4);
+                        allocations.insert((
+                            batch.effects.as_ptr() as usize,
+                            batch.retired.as_ptr() as usize,
+                        ));
+                        batch.index = index;
+                        // Include allocated encoder metadata, even with no bytecode,
+                        // so recycling must clear more than the read-set container.
+                        batch.effects.push((
+                            ChangeSet::new_uninit(),
+                            0,
+                            0,
+                            HashMap::with_capacity(8),
+                            vec![[7; 32]],
+                            vec![[9; 32]],
+                        ));
+                        batch.retired.push((ReadSet::new(), None, None));
+                        batch = send(batch)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(allocations.len() <= if workers == 0 { 1 } else { 2 + workers + 1 });
+            for index in 0..100 {
+                assert!(manager.task_for_read(index).is_some());
+            }
         }
     }
 
@@ -226,17 +323,28 @@ mod tests {
                 1,
                 workers,
                 1,
+                1,
                 true,
                 |send| {
+                    let mut batch = empty_batch(0);
                     for index in 0..9 {
-                        let mut batch = empty_batch(index);
+                        batch.index = index;
                         if index == 8 {
-                            batch.codes.push((
+                            let mut codes = HashMap::new();
+                            codes.insert(
                                 Address::ZERO,
                                 Bytecode::new_raw(vec![0x60, 1, 0x50, 0].into()),
+                            );
+                            batch.effects.push((
+                                ChangeSet::new_uninit(),
+                                0,
+                                0,
+                                codes,
+                                Vec::new(),
+                                Vec::new(),
                             ));
                         }
-                        send(batch)?;
+                        batch = send(batch)?;
                     }
                     anyhow::bail!("intentional scheduler error")
                 },
@@ -320,9 +428,10 @@ mod tests {
             second_done: bounded(1),
             completed: Mutex::new(Vec::new()),
         };
-        run(&ads, &code_db, &manager, 1, 2, 1, true, |send| {
-            send(empty_batch(0))?;
-            send(empty_batch(1))
+        run(&ads, &code_db, &manager, 1, 2, 1, 1, true, |send| {
+            let mut batch = send(empty_batch(0))?;
+            batch.index = 1;
+            send(batch).map(|_| ())
         })
         .unwrap();
         assert_eq!(*ads.completed.lock(), vec![1, 0]);
@@ -340,6 +449,7 @@ mod tests {
             &manager,
             1,
             3,
+            1,
             1,
             false,
             |send| {
@@ -363,6 +473,7 @@ mod tests {
             &MockADS::new(),
             &code_db,
             &manager,
+            1,
             1,
             1,
             1,

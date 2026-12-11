@@ -229,6 +229,18 @@ Result mailboxes are reused across the submission window; their allocation
 count depends on the window rather than the number of transactions. Compaction
 reuses history allocations within the overlay; final flush releases the maps.
 
+Persistence handoff batches recycle their effects and retired-attempt vectors
+through a bounded pool sized by the queue capacity and persistence-worker count.
+The coordinator passes complete accepted encoder effects to a persistence worker,
+which appends bytecode in task order, builds the QMDB change-set vector, and
+destroys unused encoder metadata and retired attempts before returning empty
+buffers. QMDB retains ownership of its change-set vector, so that vector is
+allocated by the persistence worker rather than recycled prematurely. Inline
+persistence reuses the same buffers on the calling thread. Queue-send timing
+includes obtaining a replacement batch from the pool; the existing worker-stage
+counters include the moved construction and cleanup work. The pool adds no threads
+and preserves transaction order and persistence task boundaries.
+
 Retries remain synchronous to guarantee progress in input order. Dispatching a
 retry and immediately waiting for it would add a handoff without overlapping
 later commits. Scheduling remains per transaction: grouping speculative jobs

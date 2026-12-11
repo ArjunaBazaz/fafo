@@ -243,9 +243,7 @@ impl OccExecutor {
             timings_enabled: self.timings_enabled,
         };
         let mut results = Vec::with_capacity(transactions.len());
-        let mut pending_changes = Vec::with_capacity(batch_size);
-        let mut pending_codes = Vec::new();
-        let mut retired = Vec::with_capacity(batch_size);
+        let mut pending = persistence::Batch::new(0, batch_size);
         let setup_ns = block_clock.elapsed_ns();
         let (mut stats, persistence_timing) = persistence::run(
             &runtime.ads,
@@ -254,6 +252,7 @@ impl OccExecutor {
             height,
             self.config.persistence_workers(),
             self.config.window.div_ceil(batch_size),
+            batch_size,
             self.timings_enabled,
             |send| {
                 scheduler::run(
@@ -262,24 +261,20 @@ impl OccExecutor {
                     &self.pool,
                     self.config.window,
                     |index, attempt, rejected| {
-                        if let Some((change_set, _, _, codes, _, _)) = attempt.output.1 {
-                            pending_codes.extend(codes);
-                            pending_changes.push(change_set);
+                        if let Some(effects) = attempt.output.1 {
+                            pending.effects.push(effects);
                         }
-                        retired.push((attempt.reads, attempt.publication, rejected));
+                        pending
+                            .retired
+                            .push((attempt.reads, attempt.publication, rejected));
                         if (index + 1) % batch_size == 0 || index + 1 == transactions.len() {
-                            send(persistence::Batch {
-                                index: index / batch_size,
-                                changes: std::mem::replace(
-                                    &mut pending_changes,
-                                    Vec::with_capacity(batch_size),
-                                ),
-                                codes: std::mem::take(&mut pending_codes),
-                                retired: std::mem::replace(
-                                    &mut retired,
-                                    Vec::with_capacity(batch_size),
-                                ),
-                            })?;
+                            pending.index = index / batch_size;
+                            // Moving the current buffer out requires no new
+                            // allocation; send returns a worker-cleared buffer.
+                            pending = send(std::mem::replace(
+                                &mut pending,
+                                persistence::Batch::new(0, 0),
+                            ))?;
                         }
                         results.push(attempt.output.0);
                         Ok(())

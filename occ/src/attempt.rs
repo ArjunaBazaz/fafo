@@ -22,7 +22,7 @@ use revm::state::Bytecode;
 use revm::Database;
 use std::collections::HashMap;
 
-type Effects = (
+pub(crate) type Effects = (
     ChangeSet,
     u128,
     u64,
